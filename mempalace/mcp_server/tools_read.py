@@ -462,7 +462,55 @@ Read AAAK naturally — expand codes mentally, treat *markers* as emotional cont
 When WRITING AAAK: use entity codes, mark emotions, keep structure tight."""
 
 
-def tool_list_wings():
+def tool_list_wings(project: str = None, wing: str = None, aliases: list = None):
+    """All wings with counts, or the one wing ``project`` resolves to."""
+    # Clients send "" for an optional argument they leave out.
+    project = project or None
+    wing = wing or None
+    if project is None:
+        if wing or aliases:
+            return {"error": "wing and aliases need a project to resolve"}
+        return _list_wing_counts()
+    try:
+        # Reject bad hints before reading the palace.
+        resolve_project_wing(project, wing=wing, aliases=aliases)
+    except ValueError as e:
+        return {"error": str(e)}
+    listed = _list_wing_counts()
+    # A failed or partial read must not look like "no such wing": the client
+    # would file under a new name next to the project's existing wing. Only a
+    # palace that holds nothing yet resolves against an empty list.
+    if "error" in listed and not _palace_has_no_wings():
+        return listed
+    known = listed.get("wings", {})
+    return {
+        "project": project,
+        **resolve_project_wing(project, wing=wing, aliases=aliases, known=known),
+    }
+
+
+def _palace_has_no_wings() -> bool:
+    """Whether a local palace provably stores no wing, not even a hidden one.
+
+    True before the first write, when there is no database file or no drawers
+    collection in it. False when the read fails or the backend is remote.
+    """
+    from ..backends.chroma_sqlite import sqlite_wing_names
+
+    try:
+        backend_name = _selected_backend_name()
+    except (BackendMismatchError, KeyError):
+        return False
+    if backend_name == "chroma":
+        if not os.path.exists(os.path.join(_config.palace_path, "chroma.sqlite3")):
+            return True
+        return sqlite_wing_names(_config.palace_path) == []
+    if backend_name in {"sqlite_exact", "rust_exact"}:
+        return not os.path.exists(os.path.join(_config.palace_path, "sqlite_exact.sqlite3"))
+    return False
+
+
+def _list_wing_counts() -> dict:
     fast = _sqlite_taxonomy()
     if fast is not None:
         _total, wing_rooms = fast
