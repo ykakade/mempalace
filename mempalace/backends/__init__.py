@@ -11,9 +11,11 @@ Public surface:
   :class:`EmbedderIdentityMismatchError`.
 * Registry: :func:`get_backend`, :func:`register`, :func:`available_backends`,
   :func:`resolve_backend_for_palace`.
+* SQLite coordination: :func:`palace_db_lock`, :func:`set_db_lock_factory`.
 * In-tree Chroma default: :class:`ChromaBackend`, :class:`ChromaCollection`.
 """
 
+from ._inproc_sqlite import palace_db_lock, set_db_lock_factory
 from .base import (
     BackendClosedError,
     BackendError,
@@ -96,8 +98,10 @@ __all__ = [
     "detect_backends_for_path",
     "get_backend",
     "get_backend_class",
+    "palace_db_lock",
     "register",
     "reset_backends",
     "resolve_backend_for_palace",
+    "set_db_lock_factory",
     "unregister",
 ]

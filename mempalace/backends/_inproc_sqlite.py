@@ -117,6 +117,7 @@ _GUARD_RETRY_SECONDS = 0.002
 _HOLDER_READY_SECONDS = 2.0
 
 _registry_lock = threading.Lock()
+_lock_factory: Optional[Callable[[str], threading.RLock]] = None
 _locks: dict[str, threading.RLock] = {}
 _anchors: dict[str, "_Anchor"] = {}
 _holders: dict[str, "_Holder"] = {}
@@ -226,17 +227,50 @@ def _key(db_path: str) -> str:
     return os.path.normcase(os.path.realpath(db_path))
 
 
+def set_db_lock_factory(factory: Optional[Callable[[str], threading.RLock]]) -> None:
+    """Configure process-local SQLite and Chroma coordination at startup.
+
+    Call only before opening clients or after all database access has stopped.
+    This discards cached locks for future lookups. It cannot update references
+    already held by callers. Pass None to restore one RLock per database.
+
+    The factory receives the normalized real path of the database file. Return
+    a re-entrant lock compatible with threading.RLock because client opens and
+    migrations acquire it recursively. For a host that already serializes
+    Chroma and SQLite, use ``set_db_lock_factory(lambda path: host_lock)``.
+
+    Concurrent first lookups may call the factory more than once. Only one
+    result is cached and used per path. Register again in a forked child.
+    """
+    global _lock_factory, _locks
+    with _registry_lock:
+        _lock_factory = factory
+        _locks = {}
+
+
 def _lock_for_key(key: str) -> threading.RLock:
     with _registry_lock:
-        lock = _locks.get(key)
-        if lock is None:
-            lock = _locks[key] = threading.RLock()
-        return lock
+        locks = _locks
+        lock = locks.get(key)
+        if lock is not None:
+            return lock
+        factory = _lock_factory
+        if factory is None:
+            lock = locks[key] = threading.RLock()
+            return lock
+
+    # Host code may itself need a lock. Run it outside the registry mutex
+    # and publish only to the cache associated with this factory.
+    candidate = factory(key)
+    with _registry_lock:
+        return locks.setdefault(key, candidate)
 
 
 def palace_db_lock(db_path) -> threading.RLock:
     """Return the process-local lock that serializes all access to ``db_path``.
 
+    Pass the database file (for example, ``palace / "chroma.sqlite3"``).
+    Hosts can use ``with palace_db_lock(db_path):`` around their own accesses.
     Re-entrant, so a thread that already holds it (a Chroma client open that
     runs a migration helper, say) can take it again.
     """
@@ -657,9 +691,11 @@ def _reset_after_fork_in_child() -> None:
     # leaves the inherited descriptors alone (closing them would drop locks).
     # The helper belongs to the parent: drop this process's pipe dup and do
     # not signal the helper to exit.
-    global _registry_lock, _locks, _anchors, _holders
+    global _registry_lock, _lock_factory, _locks, _anchors, _holders
     holders = list(_holders.values())
     _registry_lock = threading.Lock()
+    # A host factory may capture a lock held by a vanished parent thread.
+    _lock_factory = None
     _locks = {}
     _anchors = {}
     _holders = {}

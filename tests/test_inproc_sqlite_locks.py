@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -199,6 +200,126 @@ class _SpyCollection:
     def add(self, **kwargs):
         self._on_write()
         return self._inner.add(**kwargs)
+
+
+@pytest.fixture
+def db_locks(monkeypatch):
+    from mempalace import backends
+
+    monkeypatch.setattr(_inproc_sqlite, "_locks", {})
+    monkeypatch.setattr(_inproc_sqlite, "_lock_factory", None, raising=False)
+    return backends
+
+
+def test_public_db_lock_tracks_factory_changes(tmp_path, db_locks):
+    db = tmp_path / "chroma.sqlite3"
+    other = tmp_path / "other.sqlite3"
+    original = db_locks.palace_db_lock(db)
+    assert original is _inproc_sqlite.palace_db_lock(str(db))
+    assert original is not db_locks.palace_db_lock(other)
+    with original:
+        assert original.acquire(blocking=False)
+        original.release()
+
+    keys = []
+    host = threading.RLock()
+
+    def factory(key):
+        keys.append(key)
+        return host
+
+    db_locks.set_db_lock_factory(factory)
+    assert db_locks.palace_db_lock(db) is host
+    assert db_locks.palace_db_lock(tmp_path / "sub" / ".." / db.name) is host
+    assert db_locks.palace_db_lock(other) is host
+    assert keys == [os.path.normcase(os.path.realpath(path)) for path in (db, other)]
+
+    db_locks.set_db_lock_factory(None)
+    assert db_locks.palace_db_lock(db) is not host
+    assert db_locks.palace_db_lock(db) is not db_locks.palace_db_lock(other)
+
+
+def test_db_lock_factory_failure_is_retryable(tmp_path, db_locks):
+    host = threading.RLock()
+    attempts = 0
+
+    def factory(key):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("host not ready")
+        return host
+
+    db_locks.set_db_lock_factory(factory)
+    with pytest.raises(RuntimeError, match="host not ready"):
+        _inproc_sqlite.open_writer(tmp_path / "db")
+    with _inproc_sqlite.open_writer(tmp_path / "db") as conn:
+        assert _held_elsewhere(host)
+        conn.execute("CREATE TABLE t(x)")
+    assert not _held_elsewhere(host)
+    with _inproc_sqlite.open_reader(tmp_path / "db"):
+        assert _held_elsewhere(host)
+    assert not _held_elsewhere(host)
+    assert attempts == 2
+
+
+def test_db_lock_concurrent_first_lookup(tmp_path, db_locks):
+    # Host code must run outside the registry mutex. Even when two factories
+    # finish together, both callers must leave with the same lock.
+    barrier = threading.Barrier(2)
+
+    def factory(key):
+        barrier.wait(timeout=5)
+        return threading.RLock()
+
+    db_locks.set_db_lock_factory(factory)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = pool.map(db_locks.palace_db_lock, [tmp_path / "db"] * 2)
+    assert a is b is db_locks.palace_db_lock(tmp_path / "db")
+
+
+def test_db_lock_child_drops_parent_factory(db_locks, monkeypatch, tmp_path):
+    host = threading.RLock()
+    db_locks.set_db_lock_factory(lambda key: host)
+    assert db_locks.palace_db_lock(tmp_path) is host
+    monkeypatch.setattr(_inproc_sqlite, "_registry_lock", threading.Lock())
+    monkeypatch.setattr(_inproc_sqlite, "_anchors", {})
+    monkeypatch.setattr(_inproc_sqlite, "_holders", {})
+    _inproc_sqlite._reset_after_fork_in_child()
+    assert db_locks.palace_db_lock(tmp_path) is not host
+
+
+def test_host_reads_and_chroma_writes_share_one_lock(tmp_path, db_locks):
+    host = threading.RLock()
+    db_locks.set_db_lock_factory(lambda key: host)
+    backend, col, _db = _chroma(tmp_path, wal=False)
+
+    def binding_call():
+        # Model a host wrapper around Chroma. Bound the wait so a lock
+        # inversion fails the test instead of hanging the suite.
+        assert _held_elsewhere(host)
+        assert host.acquire(timeout=5)
+        host.release()
+
+    col._collection = _SpyCollection(col._collection, binding_call)
+    barrier = threading.Barrier(2)
+
+    def write():
+        for i in range(12):
+            barrier.wait(timeout=5)
+            _add(col, i)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            writer = pool.submit(write)
+            for i in range(12):
+                barrier.wait(timeout=5)
+                with host:
+                    assert _sqlite_embedding_count(str(tmp_path), _NAME) in (i, i + 1)
+            writer.result(timeout=5)
+        assert _sqlite_embedding_count(str(tmp_path), _NAME) == 12
+    finally:
+        backend.close()
 
 
 def test_chroma_writes_hold_the_palace_lock(tmp_path):
