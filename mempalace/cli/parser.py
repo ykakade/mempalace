@@ -572,6 +572,15 @@ def main():
         ),
     )
     p_repair.add_argument(
+        "--reuse-vectors",
+        action="store_true",
+        help=(
+            "For --mode from-sqlite: take the vectors that can still be read from the old "
+            "index and embed only the rest. A sample is compared with the current embedding "
+            "model first; if it does not match, every row is embedded."
+        ),
+    )
+    p_repair.add_argument(
         "--segment",
         default=None,
         help="Segment UUID filter for --mode max-seq-id (repairs only that segment).",

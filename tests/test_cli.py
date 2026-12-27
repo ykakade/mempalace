@@ -2874,6 +2874,7 @@ def test_cmd_repair_rebuild_index_alias_uses_sqlite_archive(mock_config_cls, tmp
         dest_palace=str(palace_dir),
         archive_existing_dest=True,
         dry_run=False,
+        reuse_vectors=False,
     )
 
 

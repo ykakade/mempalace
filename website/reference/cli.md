@@ -184,9 +184,26 @@ Creates a backup at `<palace_path>.backup` before rebuilding, replacing any back
 | `--source` | Source palace for `from-sqlite` (defaults to `--palace`); required archived source for `salvage-sqlite` |
 | `--salvage-timeout` | Combined SQLite subprocess timeout for `salvage-sqlite`, in seconds (default: 300) |
 | `--archive-existing` | Rename the existing palace to `<palace>.pre-rebuild-<timestamp>` first |
+| `--reuse-vectors` | With `from-sqlite`: take the vectors that can still be read from the old index and embed only the rest |
 | `--segment` | Segment UUID filter for `--mode max-seq-id` |
 | `--from-sidecar` | Pre-corruption `chroma.sqlite3` to copy clean `max_seq_id` values from |
 | `--confirm-truncation-ok` | Override the truncation safety guard. Disables the abort that protects you when the collection layer returns fewer drawers than SQLite holds |
+
+### Rebuilding without embedding everything again
+
+`--mode from-sqlite` embeds every drawer again, which can take hours on a large
+palace without a GPU. Often only the bookkeeping of the old index is damaged and
+its vectors are intact:
+
+```bash
+mempalace repair --mode from-sqlite --archive-existing --reuse-vectors
+```
+
+A vector is reused only if its drawer has not changed since the index was last
+saved. Before any is used, a sample is embedded again and compared; if one does
+not match, for example after a change of embedding model, every drawer is
+embedded. Media assets, EmbeddingGemma 2 palaces and indexes that were already
+moved to a `.corrupt-*` or `.drift-*` folder are always embedded again.
 
 ### Rebuilding only the full-text index
 

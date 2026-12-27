@@ -297,6 +297,13 @@ def _cmd_sqlite_salvage(args):
 
 def cmd_repair(args):
     """Dispatch ordinary repair or explicitly requested offline SQLite salvage."""
+    rebuilds_from_sqlite = (
+        getattr(args, "mode", "legacy") == "from-sqlite"
+        or getattr(args, "repair_action", None) == "rebuild-index"
+    )
+    if getattr(args, "reuse_vectors", False) and not rebuilds_from_sqlite:
+        print("  --reuse-vectors only applies to --mode from-sqlite.")
+        raise SystemExit(2)
     if getattr(args, "mode", "legacy") == "salvage-sqlite":
         _cmd_sqlite_salvage(args)
     else:
@@ -393,6 +400,7 @@ def _cmd_regular_repair(args):
                 dest_palace=palace_path,
                 archive_existing_dest=archive_existing,
                 dry_run=dry_run,
+                reuse_vectors=getattr(args, "reuse_vectors", False),
             )
         except RebuildPartialError as exc:
             # The error itself was already printed by rebuild_from_sqlite

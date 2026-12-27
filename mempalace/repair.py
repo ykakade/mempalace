@@ -2411,6 +2411,42 @@ class RebuildCleanupError(Exception):
         self.archive_path = archive_path
 
 
+def _load_reusable_vectors(backend: ChromaBackend, source_palace: str, collection_name: str):
+    """Return the old index's vectors once a sample matches the current model.
+
+    ``None`` means every row is embedded, as without ``--reuse-vectors``. The
+    sample is what makes reuse safe after a model change: vectors from another
+    model do not match, so none are used.
+    """
+    from .hnsw_vectors import VectorsUnavailableError, load_segment_vectors, vectors_match
+
+    try:
+        vectors = load_segment_vectors(
+            source_palace, collection_name, max_sane_seq_id=MAX_SEQ_ID_SANITY_THRESHOLD
+        )
+    except VectorsUnavailableError as exc:
+        print(f"    not reusing vectors: {exc}")
+        return None
+
+    wanted = set(vectors.sample_ids())
+    sample = [
+        (emb_id, doc)
+        for emb_id, doc, _meta in extract_via_sqlite(source_palace, collection_name)
+        if emb_id in wanted
+    ]
+    stored = vectors.lookup([emb_id for emb_id, _ in sample], [doc for _, doc in sample])
+    pairs = [(doc, vector) for (_, doc), vector in zip(sample, stored) if vector is not None]
+    if not pairs:
+        print("    not reusing vectors: the sample could not be read from the old index")
+        return None
+    fresh = backend._resolve_embedding_function()([doc for doc, _ in pairs])
+    if not vectors_match([vector for _, vector in pairs], fresh):
+        print("    not reusing vectors: a sample does not match the current embedding model")
+        return None
+    print(f"    {len(vectors)} vectors in the old index can be reused ({len(pairs)} checked)")
+    return vectors
+
+
 def _rebuild_one_collection(
     *,
     backend: ChromaBackend,
@@ -2420,6 +2456,7 @@ def _rebuild_one_collection(
     batch_size: int,
     archive_path: Optional[str],
     counts_so_far: dict[str, int],
+    reuse_vectors: bool = False,
 ) -> int:
     """Stream rows for one collection from SQLite and upsert into a
     freshly-created collection at ``dest_palace``. Returns rows
@@ -2440,16 +2477,36 @@ def _rebuild_one_collection(
     media_assets = collection_name == ASSETS_COLLECTION_NAME
     embeddinggemma2 = MempalaceConfig().embedding_model == "embeddinggemma2"
     asset_embedder = None
+    old_vectors = None
+    reused = 0
+
+    def _upsert(rows, vectors=None) -> None:
+        nonlocal upserted
+        kwargs = {
+            "ids": [ids[i] for i in rows],
+            "documents": [docs[i] for i in rows],
+            "metadatas": [metas[i] for i in rows],
+        }
+        if vectors is not None:
+            kwargs["embeddings"] = vectors
+        col.upsert(**kwargs)
+        upserted += len(rows)
 
     def _flush() -> int:
-        nonlocal upserted
+        nonlocal reused
         if not ids:
             return upserted
-        kwargs = {"ids": list(ids), "documents": list(docs), "metadatas": list(metas)}
-        if media_assets:
-            kwargs["embeddings"] = list(embeddings)
-        col.upsert(**kwargs)
-        upserted += len(ids)
+        if old_vectors is None:
+            _upsert(range(len(ids)), list(embeddings) if media_assets else None)
+        else:
+            found = old_vectors.lookup(ids, docs)
+            hits = [i for i, vector in enumerate(found) if vector is not None]
+            misses = [i for i, vector in enumerate(found) if vector is None]
+            if hits:
+                _upsert(hits, [found[i] for i in hits])
+                reused += len(hits)
+            if misses:
+                _upsert(misses)
         print(f"    upserted {upserted}")
         ids.clear()
         docs.clear()
@@ -2470,6 +2527,14 @@ def _rebuild_one_collection(
         if not media_assets:
             col = _embeddinggemma2_collection(col, embeddinggemma2)
 
+        if reuse_vectors:
+            if media_assets or embeddinggemma2:
+                # These vectors also depend on a media file or a title, which
+                # the text comparison does not cover.
+                print("    not reusing vectors: they are not made from the text alone")
+            else:
+                old_vectors = _load_reusable_vectors(backend, source_palace, collection_name)
+
         for emb_id, doc, meta in extract_via_sqlite(source_palace, collection_name):
             ids.append(emb_id)
             docs.append(doc or "")
@@ -2489,6 +2554,8 @@ def _rebuild_one_collection(
             if len(ids) >= batch_size:
                 _flush()
         _flush()
+        if old_vectors is not None:
+            print(f"    reused {reused} vectors, embedded {upserted - reused} rows")
         if (embeddinggemma2 or media_assets) and upserted:
             _verify_collection_count(col, upserted, "SQLite rebuilt collection")
         # Record the model that re-embedded the rows, for every collection,
@@ -2766,6 +2833,7 @@ def rebuild_from_sqlite(
     archive_existing_dest: bool = False,
     batch_size: int = 1000,
     dry_run: bool = False,
+    reuse_vectors: bool = False,
 ) -> dict[str, int]:
     """Rebuild a palace by reading drawers from ``source_palace``'s
     ``chroma.sqlite3`` and upserting them into a fresh palace at
@@ -2783,9 +2851,14 @@ def rebuild_from_sqlite(
 
     Re-embeds documents at upsert time using the configured embedding
     function and media assets from their local source files using the
-    provider's native media encoder. Original HNSW vectors are not preserved
-    (they live in the corrupt ``data_level0.bin`` / ``link_lists.bin``, not in
-    SQLite).
+    provider's native media encoder. By default the original HNSW vectors are
+    not preserved (they live in the corrupt ``data_level0.bin``, not in SQLite).
+
+    ``reuse_vectors`` (CLI: ``--reuse-vectors``) takes the vectors that can
+    still be read from the old ``data_level0.bin`` and embeds only the rest.
+    The HNSW graph is always built new. See :mod:`mempalace.hnsw_vectors` for
+    what makes a vector usable; a sample is also compared with the current
+    model, and one mismatch turns reuse off for that collection.
 
     ``archive_existing_dest`` controls behavior when ``dest_palace``
     already exists:
@@ -2905,6 +2978,7 @@ def rebuild_from_sqlite(
             source_palace=source_palace,
             dest_palace=dest_palace,
             in_place=in_place,
+            reuse_vectors=reuse_vectors,
         )
 
     # Acquire the single-writer mine-lock BEFORE the archive/rename. The
@@ -2925,6 +2999,7 @@ def rebuild_from_sqlite(
             dest_palace=dest_palace,
             in_place=in_place,
             batch_size=batch_size,
+            reuse_vectors=reuse_vectors,
         )
 
 
@@ -2948,6 +3023,7 @@ def _preview_rebuild_from_sqlite(
     source_palace: str,
     dest_palace: str,
     in_place: bool,
+    reuse_vectors: bool = False,
 ) -> dict[str, int]:
     """Read-only preview for :func:`rebuild_from_sqlite` (``dry_run=True``).
 
@@ -2970,7 +3046,10 @@ def _preview_rebuild_from_sqlite(
             _print_unreadable_count_refusal(collection_name=cname, palace_path=source_palace)
             return {}
         counts[cname] = n
-        print(f"  [{cname}] would re-embed and upsert {n} rows")
+        if reuse_vectors:
+            print(f"  [{cname}] would upsert {n} rows, re-embedding those without a usable vector")
+        else:
+            print(f"  [{cname}] would re-embed and upsert {n} rows")
     print(
         f"\n  Would rebuild {sum(counts.values())} total rows. Re-run without --dry-run to execute."
     )
@@ -3105,6 +3184,7 @@ def _rebuild_from_sqlite_locked(
     dest_palace: str,
     in_place: bool,
     batch_size: int,
+    reuse_vectors: bool = False,
 ) -> dict[str, int]:
     """Body of :func:`rebuild_from_sqlite`, run while holding
     ``mine_palace_lock(dest_palace)`` so the archive/rename and the
@@ -3203,6 +3283,7 @@ def _rebuild_from_sqlite_locked(
                 batch_size=batch_size,
                 archive_path=archive_path,
                 counts_so_far=counts,
+                reuse_vectors=reuse_vectors,
             )
             counts[cname] = upserted
             if upserted == 0:
