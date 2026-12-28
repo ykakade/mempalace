@@ -44,6 +44,13 @@ def test_no_match_suggests_a_name():
     assert result["stored_as"] == result["conflicts"] == []
 
 
+@pytest.mark.parametrize("project", ["wing__demo", "wing_.demo", "wing_'demo"])
+def test_suggested_name_is_usable_after_removing_the_legacy_prefix(project):
+    result = resolve_project_wing(project)
+    assert (result["wing"], result["reason"]) == ("demo", "suggested")
+    assert canonical_wing(result["wing"]) == result["wing"]
+
+
 @pytest.mark.parametrize(
     "known, exists", [(["field_notes"], False), (["field_notes", "lab"], True)]
 )
@@ -202,6 +209,27 @@ class TestListWingsProject:
         monkeypatch.setattr(server, "_selected_backend_name", lambda: "qdrant")
         monkeypatch.setattr(server, "_list_wing_counts", server._no_palace)
         assert server.tool_list_wings(project="Research") == server._no_palace()
+
+    @pytest.mark.parametrize(
+        ("backend", "database"),
+        [("chroma", "chroma.sqlite3"), ("sqlite_exact", "sqlite_exact.sqlite3")],
+    )
+    def test_inaccessible_database_path_is_not_treated_as_absent(
+        self, server, monkeypatch, palace_path, backend, database
+    ):
+        path = os.path.join(palace_path, database)
+        stat = os.stat
+
+        def restricted_stat(candidate, *args, **kwargs):
+            if candidate == path:
+                raise PermissionError(path)
+            return stat(candidate, *args, **kwargs)
+
+        error = {"error": "Backend open failed"}
+        monkeypatch.setattr(server, "_selected_backend_name", lambda: backend)
+        monkeypatch.setattr(server, "_list_wing_counts", lambda: error)
+        monkeypatch.setattr(os, "stat", restricted_stat)
+        assert server.tool_list_wings(project="Research") == error
 
     @pytest.mark.parametrize(
         "listed",

@@ -15,7 +15,7 @@ MAX_PROJECT_ALIASES = 32
 
 def _project_slug(name: str) -> str:
     """The slug that identifies a project, without the old ``wing_`` prefix."""
-    return normalize_wing_name(name).removeprefix("wing_")
+    return normalize_wing_name(name).removeprefix("wing_").lstrip("_.'")
 
 
 def _checked_hint(value, field_name: str) -> str:
