@@ -8,6 +8,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Embedding providers can be installed as separate packages.** A package
+  declares a `mempalace.embeddings` entry point, and
+  `embedding_model: "plugin:<name>"` selects it for mining, search, repair and,
+  if the provider supports it, media. A missing or duplicate provider is an
+  error; MemPalace does not fall back to MiniLM. See
+  [docs/embedding-plugins.md](docs/embedding-plugins.md).
+  ([#3017](https://github.com/MemPalace/mempalace/issues/3017))
+
 ## [3.13.0] — 2026-12-19
 
 The hub is closed to other processes and users on the same machine: a

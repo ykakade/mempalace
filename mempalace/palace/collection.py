@@ -136,6 +136,7 @@ def _enforce_embedder_identity(
         check_embedder_identity,
     )
     from ..embedding import current_model_name
+    from ..embedding_plugins import is_plugin_model
 
     # A server_embedder backend embeds with its own model and ignores the
     # injected/core embedder, so its effective identity — not the configured
@@ -194,11 +195,12 @@ def _enforce_embedder_identity(
                 except Exception:
                     logger.debug("embedder-identity record failed", exc_info=True)
         elif has_rows:
-            if model_name.startswith("embeddinggemma2:"):
+            if model_name.startswith("embeddinggemma2:") or is_plugin_model(model_name):
+                label = model_name if is_plugin_model(model_name) else "EmbeddingGemma 2"
                 raise EmbedderIdentityMismatchError(
                     f"collection {collection_name!r} has vectors but no recorded embedding identity; "
                     "the vectors may come from a different model or modality configuration. "
-                    "Rebuild the index before using it with EmbeddingGemma 2."
+                    f"Rebuild the index before using it with {label}."
                 )
             warnings.warn(
                 f"palace collection {collection_name!r} has no recorded embedder "
@@ -343,6 +345,7 @@ def get_collection(
         if collection_name not in allowed:
             raise CollectionNameMismatchError(collection_name, allowed, palace_path)
     from ..config import MempalaceConfig
+    from ..embedding_plugins import is_plugin_model
 
     # Read (and so validate) the configured model before the backend can
     # create a palace folder, collection or identity sidecar: a misspelled
@@ -351,11 +354,11 @@ def get_collection(
     if collection_name == ASSETS_COLLECTION_NAME:
         # Validate provider configuration before opening storage. The identity
         # checker intentionally degrades gracefully for legacy collections,
-        # but invalid EmbeddingGemma 2 settings must not be hidden by it.
-        if configured_model == "embeddinggemma2":
+        # but invalid EmbeddingGemma 2 or plugin settings must not be hidden by it.
+        if configured_model == "embeddinggemma2" or is_plugin_model(configured_model):
             from ..embedding import get_embedding_function
 
-            get_embedding_function(model="embeddinggemma2")
+            get_embedding_function(model=configured_model)
     backend_obj = get_backend_for_palace(palace_path, explicit=backend)
     palace_ref = PalaceRef(id=palace_path, local_path=palace_path)
     backend_options = {"read_only": True} if read_only else None

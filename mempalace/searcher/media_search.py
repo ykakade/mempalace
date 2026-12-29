@@ -36,6 +36,7 @@ def search_with_media(
     Missing asset files remain searchable references with ``available=False``.
     """
     from ..embedding import embedding_section, get_embedding_function
+    from ..embedding_plugins import is_plugin_model
     from ..palace import ASSETS_COLLECTION_NAME
     from . import (
         _beyond_max_distance,
@@ -46,8 +47,12 @@ def search_with_media(
     )
 
     try:
-        if MempalaceConfig().embedding_model != "embeddinggemma2":
-            raise ValueError("Media and code task search require embedding_model='embeddinggemma2'")
+        model = MempalaceConfig().embedding_model
+        if model != "embeddinggemma2" and not is_plugin_model(model):
+            raise ValueError(
+                "Media and code task search require embedding_model='embeddinggemma2' "
+                "or a plugin:<name> provider that supports them"
+            )
         if query_task not in {"search", "code"}:
             raise ValueError("query_task must be 'search' or 'code'")
         if not isinstance(include_media, bool):
@@ -89,6 +94,8 @@ def search_with_media(
             raise ValueError("No text or media index found; mine the sandbox corpus first")
         with embedding_section():
             ef = get_embedding_function()
+            if query_task == "code" and not callable(getattr(ef, "embed_code_query", None)):
+                raise ValueError(f"{model} does not provide code task search (embed_code_query)")
             query_vectors = (
                 ef.embed_code_query([query]) if query_task == "code" else ef.embed_query([query])
             )
@@ -178,5 +185,6 @@ def search_with_media(
             return {**refused, "results": []}
         return {
             "error": str(exc),
-            "hint": "Use the isolated embeddinggemma2 palace and compatible indexes.",
+            "hint": "Use a palace built with embeddinggemma2 or a media-capable plugin:<name> "
+            "provider, and compatible indexes.",
         }

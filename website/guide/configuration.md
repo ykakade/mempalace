@@ -48,6 +48,7 @@ runs MemPalace. Environment values take precedence. Without a configured model,
 | `embeddinggemma` / ONNX | Yes | Install `mempalace[gpu]` | Install `mempalace[dml]` | Skipped by `auto`; explicit requests must pass a health check or fall back to CPU | No; interpreted as `auto` |
 | `embeddinggemma2` / PyTorch, experimental | Yes | Requires a CUDA-enabled PyTorch build | No; interpreted as `auto` | No; interpreted as `auto` | Yes, when PyTorch and the model health checks support it |
 | `openai-compat` / HTTP endpoint | Endpoint decides | Endpoint decides | Endpoint decides | Endpoint decides | Endpoint decides |
+| `plugin:<name>` / [installed provider](https://github.com/MemPalace/mempalace/blob/develop/docs/embedding-plugins.md) | Provider decides | Provider decides | Provider decides | Provider decides | Provider decides |
 
 `auto` selects an available provider compatible with the model. For the built-in
 ONNX models this means CUDA, then DirectML, then CPU. EmbeddingGemma 2 prefers

@@ -1,8 +1,9 @@
 """Embedding function factory with hardware acceleration.
 
 Returns a ChromaDB-compatible embedding function — either a local ONNX model
-bound to a user-selected ONNX Runtime execution provider, or an
-OpenAI-compatible HTTP ``/v1/embeddings`` endpoint.
+bound to a user-selected ONNX Runtime execution provider, an
+OpenAI-compatible HTTP ``/v1/embeddings`` endpoint, or an installed provider
+package selected as ``plugin:<name>`` (see :mod:`mempalace.embedding_plugins`).
 
 Three embedding-model options are available, selected via
 ``MEMPALACE_EMBEDDING_MODEL`` or ``embedding_model`` in
@@ -68,6 +69,7 @@ import threading
 from typing import Optional
 
 from ._once import first_time
+from .embedding_plugins import is_plugin_model, load_plugin_provider, valid_plugin_model
 from .version import __version__
 
 logger = logging.getLogger(__name__)
@@ -192,8 +194,9 @@ _TORCH_ONLY_DEVICES = frozenset({"mps"})
 _EF_CACHE: dict = {}
 # Check-then-construct on the cache must be atomic: without it, two threads
 # resolving the same key each keep their own EF instance, and each instance
-# later lazy-loads its own copy of the model.
-_EF_CACHE_LOCK = threading.Lock()
+# later lazy-loads its own copy of the model. Reentrant because a plugin factory
+# runs under it and may wrap a built-in model from get_embedding_function().
+_EF_CACHE_LOCK = threading.RLock()
 
 # One-shot guard for _preload_cuda_dlls: the CUDA and cuDNN libraries only
 # need loading once per process, before the first CUDA InferenceSession. The
@@ -1272,7 +1275,7 @@ def configured_embedding_function():
     """
     try:
         return get_embedding_function()
-    except UnknownEmbeddingModelError:
+    except (UnknownEmbeddingModelError, EmbeddingFunctionUnavailableError):
         raise
     except Exception as exc:
         from .config import MempalaceConfig
@@ -1354,7 +1357,8 @@ _UNKNOWN_MODEL_HINT = "Fix embedding_model in config.json or MEMPALACE_EMBEDDING
 _IDENTITY_NOT_RECORDED_HINT = "Check that the palace directory is writable, then retry."
 _UNAVAILABLE_EF_HINT = (
     "Fix the embedding settings in config.json (for openai-compat: embedding_api_url "
-    "and embedding_api_model) or install the missing dependency, then retry."
+    "and embedding_api_model; for plugin:<name>: the provider package and its own settings) "
+    "or install the missing dependency, then retry."
 )
 _EMBEDDING_API_HINT = (
     "Check that the embedding server at embedding_api_url is running and reachable, "
@@ -1460,17 +1464,17 @@ def _normalize_stored_model_name(name) -> str:
     ``embedding_model`` with MiniLM but recorded the raw name
     (``"all-minilm-l6-v2"``, ``"none"`` from a JSON null, ``"minilm-l6"``,
     even a typo such as ``"embedinggemma2"``). So a recorded name that is
-    neither a supported model nor an ``embeddinggemma2:`` identity reads as
-    ``"minilm"``; supported names and gemma2 identities are returned as is
-    and stay strict. A bare ``"embeddinggemma2"`` is legacy too: EmbeddingGemma
-    2 palaces always record the full ``embeddinggemma2:<model>@<revision>:...``
-    identity, so the bare name can only come from a build that did not know
+    neither a supported model nor an ``embeddinggemma2:`` or ``plugin:``
+    identity reads as ``"minilm"``; supported names and those identities are
+    returned as is and stay strict. A bare ``"embeddinggemma2"`` is legacy
+    too: EmbeddingGemma 2 palaces always record the full
+    ``embeddinggemma2:<model>@<revision>:...`` identity, so the bare name can only come from a build that did not know
     the model and embedded with MiniLM. Only for core embedders: a
     ``server_embedder`` backend's names are its own and must not go through
     here.
     """
     stored = str(name or "").strip().lower()
-    if stored.startswith("embeddinggemma2:"):
+    if stored.startswith("embeddinggemma2:") or valid_plugin_model(stored):
         return stored
     if stored in _KNOWN_EMBEDDING_MODELS and stored != "embeddinggemma2":
         return stored
@@ -1486,9 +1490,11 @@ def _resolve_embedding_model(model) -> str:
     ``_GUARDED_MODEL_FAMILIES``: starts with ``embeddinggemma`` or within edit
     distance 2 of ``embeddinggemma``/``embeddinggemma2``; starts with
     ``openai`` or within edit distance 2 of ``openai-compat``) raises
-    :class:`UnknownEmbeddingModelError` naming the likely intended model. Any
-    other unrecognized value (``"all-minilm-l6-v2"``, an empty string, a JSON
-    ``null`` read back as ``"none"``) falls back to ``"minilm"``, as it always
+    :class:`UnknownEmbeddingModelError` naming the likely intended model, and so
+    does a malformed ``plugin:`` selection. A well-formed one is returned
+    without looking the package up. Any other unrecognized value
+    (``"all-minilm-l6-v2"``, an empty string, a JSON ``null``
+    read back as ``"none"``) falls back to ``"minilm"``, as it always
     has, with a warning logged once per process and value.
     :attr:`MempalaceConfig.embedding_model` resolves through here too, so
     mine, search and MCP writes all embed with the same function for the
@@ -1496,9 +1502,15 @@ def _resolve_embedding_model(model) -> str:
     (:func:`current_model_name`) is the resolved name.
     """
     name = "" if model is None else str(model).strip().lower()
-    if name in _KNOWN_EMBEDDING_MODELS:
+    if name in _KNOWN_EMBEDDING_MODELS or valid_plugin_model(name):
         return name
-    valid = ", ".join(sorted(_KNOWN_EMBEDDING_MODELS))
+    valid = ", ".join([*sorted(_KNOWN_EMBEDDING_MODELS), "plugin:<name>"])
+    if name == "plugin" or is_plugin_model(name):
+        raise UnknownEmbeddingModelError(
+            f"Malformed embedding_model {name!r}; an installed provider is selected as "
+            "plugin:<name>, where <name> uses letters, digits, '.', '_' and '-'. "
+            "Not falling back to 'minilm'."
+        )
     suggestions = _near_miss_suggestions(name) if name else ()
     if suggestions:
         did_you_mean = " or ".join(repr(suggestion) for suggestion in suggestions)
@@ -1597,6 +1609,18 @@ def get_embedding_function(device: Optional[str] = None, model: Optional[str] = 
                 _EF_CACHE[cache_key] = cached
         return cached
 
+    if is_plugin_model(model):
+        with _EF_CACHE_LOCK:
+            cached = _EF_CACHE.get((model,))
+            if cached is None:
+                try:
+                    cached = load_plugin_provider(model)
+                except Exception as exc:
+                    raise EmbeddingFunctionUnavailableError(model, exc) from exc
+                _EF_CACHE[(model,)] = cached
+                logger.info("Embedding function initialized (%s)", model)
+        return cached
+
     # OpenAI-compatible embedding API: bypasses local ONNX entirely. Checked
     # before device→provider resolution since it needs no hardware accelerator.
     if model == "openai-compat":
@@ -1681,6 +1705,8 @@ def describe_device(device: Optional[str] = None, model: Optional[str] = None) -
         cfg = MempalaceConfig()
         model = cfg.embedding_model
     model = _resolve_embedding_model(model)
+    if is_plugin_model(model):
+        return model
     if model == "openai-compat":
         url = (cfg or MempalaceConfig()).embedding_api_url
         return f"openai-compat ({url})" if url else "openai-compat"
@@ -1747,8 +1773,12 @@ def probe_dimension(device: Optional[str] = None, model: Optional[str] = None) -
         return cached
     try:
         ef = get_embedding_function(device=device, model=model)
-        vectors = ef(input=["probe"])
-        dim = len(vectors[0]) if vectors and vectors[0] is not None else 0
+        if is_plugin_model(name):
+            # Declared by contract; a probe could be a billed API request.
+            dim = ef.dimension
+        else:
+            vectors = ef(input=["probe"])
+            dim = len(vectors[0]) if vectors and vectors[0] is not None else 0
     except Exception as exc:
         log = logger.warning if first_time("embedding", "dim-probe", name) else logger.debug
         log(
@@ -1788,10 +1818,14 @@ def clear_embedding_cache() -> int:
     import sys
 
     with _EF_CACHE_LOCK:
-        evicted = list(_EF_CACHE.values())
+        evicted = list(_EF_CACHE.items())
         _EF_CACHE.clear()
 
-    for ef in evicted:
+    for key, ef in evicted:
+        if is_plugin_model(key[0]):
+            # Its attributes are not ours: an open collection may still hold
+            # this provider, and clearing e.g. ``_model`` would break it.
+            continue
         load_lock = getattr(ef, "_load_lock", None)
         ctx = load_lock if load_lock is not None else contextlib.nullcontext()
         with ctx:

@@ -182,21 +182,25 @@ def _validate_provider(media_type: str):
 
     from .config import MempalaceConfig
     from .embedding import get_embedding_function
+    from .embedding_plugins import is_plugin_model
 
     cfg = MempalaceConfig()
-    if cfg.embedding_model != "embeddinggemma2":
+    model = cfg.embedding_model
+    plugin = is_plugin_model(model)
+    if model != "embeddinggemma2" and not plugin:
         raise MediaAssetSetupError(
-            "native media indexing requires embedding_model='embeddinggemma2'; "
-            f"the configured provider is {cfg.embedding_model!r}"
+            "native media indexing requires embedding_model='embeddinggemma2' or a "
+            "plugin:<name> provider with media support; "
+            f"the configured provider is {model!r}"
         )
+    label = model if plugin else "EmbeddingGemma 2"
     try:
-        embedder = get_embedding_function(model="embeddinggemma2")
+        embedder = get_embedding_function(model=model)
     except Exception as exc:
-        raise MediaAssetSetupError(
-            f"could not initialize the EmbeddingGemma 2 provider: {exc}"
-        ) from exc
+        raise MediaAssetSetupError(f"could not initialize the {label} provider: {exc}") from exc
     dimension = getattr(embedder, "dimension", None)
-    if dimension not in _SUPPORTED_EMBEDDING_DIMENSIONS:
+    # A plugin's dimension was validated when it was built.
+    if not plugin and dimension not in _SUPPORTED_EMBEDDING_DIMENSIONS:
         raise MediaAssetSetupError(
             "media assets require EmbeddingGemma 2 dimension 768, 512, 256, or 128; "
             f"configured dimension is {dimension!r}"
@@ -205,12 +209,12 @@ def _validate_provider(media_type: str):
     needed = _MEDIA_MODALITY[media_type]
     if needed not in modalities and "all" not in modalities:
         raise MediaAssetSetupError(
-            f"EmbeddingGemma 2 is configured for {getattr(embedder, 'modalities', None)!r}; "
+            f"{label} is configured for {getattr(embedder, 'modalities', None)!r}; "
             f"enable the {needed} encoder to index {media_type} assets"
         )
     if not callable(getattr(embedder, "embed_media", None)):
         raise MediaAssetSetupError(
-            "the configured EmbeddingGemma 2 provider does not expose native media embedding"
+            f"the configured {label} provider does not expose native media embedding"
         )
     return embedder
 

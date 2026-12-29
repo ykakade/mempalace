@@ -1194,8 +1194,9 @@ class MempalaceConfig:
 
         Values: ``"minilm"`` (ChromaDB's all-MiniLM-L6-v2 — English-only),
         ``"embeddinggemma"`` (multilingual, 100+ languages),
-        ``"embeddinggemma2"`` (Google EmbeddingGemma 2), or
-        ``"openai-compat"`` (embeddings served by an OpenAI-compatible
+        ``"embeddinggemma2"`` (Google EmbeddingGemma 2),
+        ``"plugin:<name>"`` (a provider from an installed package, see
+        :mod:`mempalace.embedding_plugins`), or ``"openai-compat"`` (embeddings served by an OpenAI-compatible
         ``/v1/embeddings`` endpoint — see ``embedding_api_url`` /
         ``embedding_api_model`` / ``embedding_api_key``). Read from env
         ``MEMPALACE_EMBEDDING_MODEL`` first, then ``embedding_model`` in
@@ -1451,7 +1452,8 @@ class MempalaceConfig:
         """Persist the embedding-model choice to ``config.json``.
 
         ``mempalace init --embedding-model`` calls this. Accepts ``"minilm"``,
-        ``"embeddinggemma"``, ``"embeddinggemma2"``, or ``"openai-compat"``;
+        ``"embeddinggemma"``, ``"embeddinggemma2"``, ``"openai-compat"``, or
+        ``"plugin:<name>"``;
         other values are normalized to lowercase and persisted
         (:attr:`embedding_model` then reads unrecognized values as minilm,
         with a warning, and refuses near misses of supported names).

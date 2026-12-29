@@ -19,6 +19,21 @@ def _reconfigure_stdio_utf8_on_windows():
     reconfigure_stdio_utf8_on_windows(stdout_errors="replace", stderr_errors="replace")
 
 
+def _embedding_model_choice(value: str) -> str:
+    """``init --embedding-model``: a built-in model or a well-formed ``plugin:<name>``.
+
+    Unlike config.json, where an unrecognized name reads as minilm, a name
+    typed here is refused, as argparse ``choices`` did.
+    """
+    from ..embedding import _KNOWN_EMBEDDING_MODELS
+    from ..embedding_plugins import valid_plugin_model
+
+    if value in _KNOWN_EMBEDDING_MODELS or valid_plugin_model(value.lower()):
+        return value
+    allowed = ", ".join([*sorted(_KNOWN_EMBEDDING_MODELS), "plugin:NAME"])
+    raise argparse.ArgumentTypeError(f"invalid choice: {value!r} (choose from {allowed})")
+
+
 def main():
     """CLI entry point for the ``mempalace`` console script.
 
@@ -103,11 +118,13 @@ def main():
     p_init.add_argument(
         "--embedding-model",
         default=None,
-        choices=["embeddinggemma", "embeddinggemma2", "minilm", "openai-compat"],
+        type=_embedding_model_choice,
+        metavar="{embeddinggemma,embeddinggemma2,minilm,openai-compat,plugin:NAME}",
         help=(
             "Embedding model to record in config.json for this palace. "
             "embeddinggemma is multilingual (~300 MB download); minilm is "
-            "English-only (~30 MB). Left unset, the configured or default model applies."
+            "English-only (~30 MB); plugin:NAME is a provider from an installed package. "
+            "Left unset, the configured or default model applies."
         ),
     )
     p_init.add_argument(
@@ -357,13 +374,13 @@ def main():
     p_search.add_argument(
         "--include-media",
         action="store_true",
-        help="Include local media assets using shared EmbeddingGemma 2 cosine ranking",
+        help="Include local media assets using cosine ranking (embeddinggemma2 or a plugin provider)",
     )
     p_search.add_argument(
         "--query-task",
         choices=["search", "code"],
         default="search",
-        help="Use the EmbeddingGemma 2 code retrieval prompt (default: search)",
+        help="Use the provider's code retrieval prompt, e.g. EmbeddingGemma 2 (default: search)",
     )
     p_search.add_argument(
         "--since",

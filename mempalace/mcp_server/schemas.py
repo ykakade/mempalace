@@ -362,13 +362,13 @@ TOOLS = {
                 "include_media": {
                     "type": "boolean",
                     "x-mempalace-strict": True,
-                    "description": "Opt in to local image/audio/video assets and text in the shared EmbeddingGemma 2 space. Returns media paths and metadata with cosine ranking.",
+                    "description": "Opt in to local image/audio/video assets and text in one shared vector space (EmbeddingGemma 2 or a plugin provider with media support). Returns media paths and metadata with cosine ranking.",
                 },
                 "query_task": {
                     "type": "string",
                     "x-mempalace-strict": True,
                     "enum": ["search", "code"],
-                    "description": "EmbeddingGemma 2 task prompt: general search (default) or native code retrieval.",
+                    "description": "Task prompt (EmbeddingGemma 2 or a plugin provider): general search (default) or native code retrieval.",
                 },
                 "context": {
                     "type": "string",

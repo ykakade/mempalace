@@ -350,8 +350,20 @@ def _delete_collection_if_exists(backend, palace_path: str, collection_name: str
         return
 
 
+def _wraps_rebuild_embeddings(model: str) -> bool:
+    """Whether rebuilds embed through MemPalace instead of Chroma's bound function.
+
+    EmbeddingGemma 2 needs the metadata-aware encoder. It and plugins also have
+    their own Chroma function name, which Chroma refuses to open over a
+    collection another model created, so the old rows are read without one.
+    """
+    from .embedding_plugins import is_plugin_model
+
+    return model == "embeddinggemma2" or is_plugin_model(model)
+
+
 def _embeddinggemma2_collection(collection, enabled: bool):
-    """Wrap rebuild writes with EmbeddingGemma 2's metadata-aware encoder."""
+    """Wrap rebuild writes with the configured encoder (EmbeddingGemma 2 or a plugin)."""
     if not enabled:
         return collection
     from .backends.embedding_wrapper import EmbeddingCollection
@@ -369,6 +381,7 @@ def _record_rebuilt_embedder_identity(collection, palace_path: str) -> None:
     """
     from .backends.base import EmbedderIdentityRecordError
     from .embedding import get_embedder_identity
+    from .embedding_plugins import is_plugin_model
     from .palace import clear_validated_embedder_identity
 
     identity = get_embedder_identity()
@@ -377,9 +390,14 @@ def _record_rebuilt_embedder_identity(collection, palace_path: str) -> None:
     except EmbedderIdentityRecordError as exc:
         # The rebuilt rows are verified and kept; only the record failed.
         # Say so loudly instead of leaving the palace unrecorded in silence.
+        # An EmbeddingGemma 2 identity is selected by its bare name; a plugin's
+        # identity is the selection itself.
+        model = identity.model_name
+        if not is_plugin_model(model):
+            model = model.split(":")[0]
         print(
             f"  WARNING: {exc}\n  Once fixed, record it with: mempalace --palace "
-            f"{palace_path} palace set-embedder --model {identity.model_name.split(':')[0]}"
+            f"{palace_path} palace set-embedder --model {model}"
         )
     clear_validated_embedder_identity(palace_path)
 
@@ -392,7 +410,8 @@ def _asset_media_embedder():
     if not callable(getattr(embedder, "embed_media", None)):
         raise RuntimeError(
             "repairing mempalace_assets requires an embedding provider with native "
-            "media support; select EmbeddingGemma 2 and enable the asset modality"
+            "media support; select EmbeddingGemma 2 or a plugin:<name> provider and "
+            "enable the asset modality"
         )
     return embedder
 
@@ -2230,9 +2249,9 @@ def _rebuild_index_under_lease(
     """Run rebuild_index's snapshot/rebuild body under its writer lease."""
     from .config import MempalaceConfig
 
-    embeddinggemma2 = MempalaceConfig().embedding_model == "embeddinggemma2"
+    wrap_embeddings = _wraps_rebuild_embeddings(MempalaceConfig().embedding_model)
     try:
-        if embeddinggemma2:
+        if wrap_embeddings:
             # Opening through get_collection binds the configured EF, and
             # Chroma rejects that name when the existing collection was
             # created by the previous model. Use this backend's prepared
@@ -2296,7 +2315,7 @@ def _rebuild_index_under_lease(
             batch_size,
             collection_name=collection_name,
             progress=progress,
-            embeddinggemma2=embeddinggemma2,
+            embeddinggemma2=wrap_embeddings,
         )
     except RebuildCollectionError as e:
         progress(f"\n  ERROR during rebuild: {e}")
@@ -2321,7 +2340,7 @@ def _rebuild_index_under_lease(
                     len(all_ids),
                     batch_size,
                     progress=progress,
-                    embeddinggemma2=embeddinggemma2,
+                    embeddinggemma2=wrap_embeddings,
                 )
                 progress(
                     "  Recovery succeeded: live collection restored from the verified temp copy."
@@ -2438,7 +2457,7 @@ def _rebuild_one_collection(
     from .palace import ASSETS_COLLECTION_NAME
 
     media_assets = collection_name == ASSETS_COLLECTION_NAME
-    embeddinggemma2 = MempalaceConfig().embedding_model == "embeddinggemma2"
+    wrap_embeddings = _wraps_rebuild_embeddings(MempalaceConfig().embedding_model)
     asset_embedder = None
 
     def _flush() -> int:
@@ -2468,7 +2487,7 @@ def _rebuild_one_collection(
             asset_embedder = _asset_media_embedder()
         col = backend.create_collection(dest_palace, collection_name)
         if not media_assets:
-            col = _embeddinggemma2_collection(col, embeddinggemma2)
+            col = _embeddinggemma2_collection(col, wrap_embeddings)
 
         for emb_id, doc, meta in extract_via_sqlite(source_palace, collection_name):
             ids.append(emb_id)
@@ -2489,7 +2508,7 @@ def _rebuild_one_collection(
             if len(ids) >= batch_size:
                 _flush()
         _flush()
-        if (embeddinggemma2 or media_assets) and upserted:
+        if (wrap_embeddings or media_assets) and upserted:
             _verify_collection_count(col, upserted, "SQLite rebuilt collection")
         # Record the model that re-embedded the rows, for every collection,
         # once the rebuilt count matches what was upserted. Elsewhere
